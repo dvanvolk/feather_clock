@@ -35,10 +35,11 @@ const char* WIFI_SSID      = SECRET_WIFI_SSID;
 const char* WIFI_PASSWORD  = SECRET_WIFI_PASSWORD;
 const char* DEVICE_NAME    = SECRET_DEVICE_NAME;
 
-// NTP servers — passed to configTime() all at once so the first responder wins
-const char* NTP_SERVER_1 = "216.239.35.0";   // time1.google.com
-const char* NTP_SERVER_2 = "216.239.35.4";   // time2.google.com
-const char* NTP_SERVER_3 = "129.6.15.28";    // time.nist.gov
+// NTP servers — passed to configTime() all at once so the first responder wins.
+// Hostnames (not hardcoded IPs) so DNS keeps this working if server addresses change.
+const char* NTP_SERVER_1 = "pool.ntp.org";
+const char* NTP_SERVER_2 = "time.nist.gov";
+const char* NTP_SERVER_3 = "time.google.com";
 
 // POSIX timezone string — handles DST transitions automatically.
 // Eastern:  "EST5EDT,M3.2.0,M11.1.0"
@@ -62,6 +63,7 @@ const char* MQTT_PREFIX = "feather_clock";
 // ------------------------------------------------------------
 const unsigned long CLOCK_UPDATE_MS  = 1000UL;
 const unsigned long NTP_RESYNC_MS    = 24UL * 60 * 60 * 1000;
+const unsigned long NTP_RETRY_MS     = 15UL * 60 * 1000;  // retry this soon after a failed sync, instead of waiting a full day
 const unsigned long MQTT_REPORT_MS   = 5UL  * 60 * 1000;
 const unsigned int  WIFI_TIMEOUT_MS  = 10000;
 const unsigned int  WIFI_RETRY_MS    = 500;
@@ -98,8 +100,11 @@ unsigned long      lastNtpSync      = 0;
 unsigned long      lastMqttReport   = 0;
 int                lastDisplayedMin = -1;
 char               lastNtpSyncStr[32] = "Never";  // ISO 8601 local time of last NTP sync
+char               ntpSyncStatus[8]   = "";       // "" until first sync attempt, then "ok" or "failed"
 bool               mqttReportPending = false;
 bool               ntpSyncPending    = false;
+float              cachedDhtTempF    = NAN;      // Read before WiFi connects; ESP8266 RF skews DHT22
+float              cachedDhtHumid    = NAN;
 
 // ------------------------------------------------------------
 // Display helpers
@@ -203,15 +208,22 @@ time_t fetchNTP() {
 
 // Sync UTC from NTP into the DS3231, then log the local time.
 bool syncNTP() {
+  // Sample DHT before WiFi so ESP8266 RF heat doesn't bias the reading
+  cachedDhtTempF = C_TO_F(dht.readTemperature());
+  cachedDhtHumid = dht.readHumidity();
   connectWiFi();
   if (WiFi.status() != WL_CONNECTED) {
     Serial.println("NTP sync skipped: no WiFi.");
+    strcpy(ntpSyncStatus, "failed");
     return false;
   }
 
   time_t utc = fetchNTP();
 
   if (utc == 0) {
+    strcpy(ntpSyncStatus, "failed");
+    // Report the failure to MQTT immediately while WiFi is already up
+    reportToMQTT();
     disconnectWiFi();
     return false;
   }
@@ -220,13 +232,22 @@ bool syncNTP() {
   rtc.adjust(DateTime(utc));
 
   struct tm local = utcToLocal(utc);
-  // ISO 8601 format — required by HA's timestamp device class
-  snprintf(lastNtpSyncStr, sizeof(lastNtpSyncStr), "%04d-%02d-%02dT%02d:%02d:%02d",
+  // RFC 3339 / ISO 8601 with explicit UTC offset — required by HA's timestamp device class
+  // This toolchain's struct tm has no tm_gmtoff, so derive it: local wall time minus UTC.
+  DateTime localWall(local.tm_year + 1900, local.tm_mon + 1, local.tm_mday,
+                     local.tm_hour, local.tm_min, local.tm_sec);
+  long offsetSec = (long)localWall.unixtime() - (long)utc;
+  char offsetSign = (offsetSec < 0) ? '-' : '+';
+  long absOffsetSec = labs(offsetSec);
+  snprintf(lastNtpSyncStr, sizeof(lastNtpSyncStr), "%04d-%02d-%02dT%02d:%02d:%02d%c%02d:%02d",
            local.tm_year + 1900, local.tm_mon + 1, local.tm_mday,
-           local.tm_hour, local.tm_min, local.tm_sec);
+           local.tm_hour, local.tm_min, local.tm_sec,
+           offsetSign, (int)(absOffsetSec / 3600), (int)((absOffsetSec % 3600) / 60));
 
   Serial.printf("DS3231 updated. Local time: %s (DST %s)\n",
                 lastNtpSyncStr, local.tm_isdst ? "ON" : "OFF");
+
+  strcpy(ntpSyncStatus, "ok");
 
   // Report to MQTT immediately after NTP sync while WiFi is already up
   reportToMQTT();
@@ -290,6 +311,7 @@ void publishDiscovery() {
     { "rtc_temperature", "RTC Temperature", "\xc2\xb0""F", "temperature"     },
     { "wifi_rssi",       "WiFi RSSI",       "dBm",          "signal_strength" },
     { "last_ntp_sync",   "Last NTP Sync",   "",             "timestamp"       },
+    { "ntp_sync_status", "NTP Sync Status", "",             ""                },
   };
 
   for (auto& s : sensors) {
@@ -322,8 +344,8 @@ void reportToMQTT() {
 
   String prefix = String(MQTT_PREFIX) + "/" + DEVICE_NAME + "/";
 
-  float dhtTempF = C_TO_F(dht.readTemperature());
-  float dhtHumid = dht.readHumidity();
+  float dhtTempF = cachedDhtTempF;
+  float dhtHumid = cachedDhtHumid;
   if (!isnan(dhtTempF) && !isnan(dhtHumid)) {
     char dhtTempStr[8], dhtHumStr[8];
     snprintf(dhtTempStr, sizeof(dhtTempStr), "%.1f", dhtTempF);
@@ -344,6 +366,10 @@ void reportToMQTT() {
   if (strcmp(lastNtpSyncStr, "Never") != 0)
     mqtt.publish((prefix + "last_ntp_sync").c_str(), lastNtpSyncStr, true);
 
+  // Skip until a sync has actually been attempted this boot
+  if (ntpSyncStatus[0] != '\0')
+    mqtt.publish((prefix + "ntp_sync_status").c_str(), ntpSyncStatus, true);
+
   char rssiStr[8];
   snprintf(rssiStr, sizeof(rssiStr), "%d", WiFi.RSSI());
   mqtt.publish((prefix + "wifi_rssi").c_str(), rssiStr, true);
@@ -354,6 +380,9 @@ void reportToMQTT() {
 
 // Connect WiFi, report to MQTT, disconnect.
 void reportToMQTTWithWiFi() {
+  // Sample DHT before WiFi so ESP8266 RF heat doesn't bias the reading
+  cachedDhtTempF = C_TO_F(dht.readTemperature());
+  cachedDhtHumid = dht.readHumidity();
   connectWiFi();
   if (WiFi.status() != WL_CONNECTED) return;
   reportToMQTT();
@@ -449,14 +478,16 @@ void loop() {
   // so the display never freezes through a minute-rollover tick.
   if (safeToStartWiFi()) 
   {
-    if (ntpSyncPending) 
+    if (ntpSyncPending)
     {
-      syncNTP();              // piggybacks MQTT report while WiFi is up
-      lastNtpSync       = millis();
+      bool synced = syncNTP();  // piggybacks MQTT report while WiFi is up
       lastMqttReport    = millis();
       ntpSyncPending    = false;
       mqttReportPending = false;
-    } 
+      // On failure, retry after NTP_RETRY_MS instead of waiting a full NTP_RESYNC_MS —
+      // otherwise one bad sync silently delays the next attempt by a full day.
+      lastNtpSync = synced ? millis() : millis() - (NTP_RESYNC_MS - NTP_RETRY_MS);
+    }
     else if (mqttReportPending)
     {
       reportToMQTTWithWiFi();
